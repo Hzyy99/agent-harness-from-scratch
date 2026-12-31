@@ -6,7 +6,9 @@
 
 运行:  python 04_checkpoint.py   (无需 API key)
 """
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -51,7 +53,7 @@ def demo_thread_and_resume():
 
 def demo_sqlite_restart():
     print("=== 示例 B:SQLite 跨进程持久化 ===")
-    db = "/tmp/tinygraph_demo.sqlite"
+    db = os.path.join(tempfile.gettempdir(), "tinygraph_demo.sqlite")
     Path(db).unlink(missing_ok=True)
 
     # —— 第一个 "进程":跑到一半假设崩溃,我们只跑出前两步的检查点 ——
@@ -88,7 +90,7 @@ def demo_time_travel():
         print(f"  step={cp.step} count={cp.channel_values.get('count')} "
               f"next={cp.next_nodes} id={cp.checkpoint_id[-8:]}")
 
-    # 挑一个 "过去" 的检查点(count==1 那一步),从它恢复继续走
+    # 挑一个 "过去" 的检查点(count==1 那一步),从它真正恢复并重新往下走
     target = [cp for cp in history if cp.channel_values.get("count") == 1][0]
     print(f"\n从 count=1 的检查点(id ...{target.checkpoint_id[-8:]})重新往下走:")
     branch_config = {"configurable": {"thread_id": "tt-1",
@@ -96,6 +98,8 @@ def demo_time_travel():
     snap = app.get_state(branch_config)
     print("  读回该检查点 count:", snap.channel_values["count"],
           "next:", snap.next_nodes)
+    replayed = app.invoke(None, branch_config)
+    print("  从历史点续跑完成 → count:", replayed["count"], "| log:", replayed["log"])
 
 
 if __name__ == "__main__":

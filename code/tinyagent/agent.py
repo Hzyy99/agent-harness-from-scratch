@@ -36,7 +36,18 @@ class Agent:
 
     def stream(self, input: Dict[str, Any], config: Optional[Dict] = None,
                stream_mode: str = "updates"):
-        return self._compiled.stream(input, config, stream_mode=stream_mode)
+        for mw in self._middleware:
+            input = mw.before_agent(input) or input
+        last_state: Optional[Dict[str, Any]] = None
+        for ev in self._compiled.stream(input, config, stream_mode=stream_mode):
+            if stream_mode == "values" and isinstance(ev, dict) and "__interrupt__" not in ev:
+                last_state = ev
+            elif isinstance(ev, dict) and "state" in ev:
+                last_state = ev["state"]
+            yield ev
+        if last_state is not None:
+            for mw in reversed(self._middleware):
+                last_state = mw.after_agent(last_state) or last_state
 
     def get_state(self, config):
         return self._compiled.get_state(config)
@@ -84,13 +95,19 @@ def create_agent(
             ai = mw.after_model(ai) or ai
         return {"messages": [ai]}
 
-    # ---- tools 节点:执行所有被请求的工具(前后挂 wrap_tool_call)
+    # ---- tools 节点:执行所有被请求的工具(前后挂 wrap_tool_call，未知工具与异常转错误消息)
     def call_tools(state: Dict[str, Any]) -> Dict[str, Any]:
         last = state["messages"][-1]
         out: List[BaseMessage] = []
         for call in last.tool_calls:
             def base_tool(c=call):
-                return tools_by_name[c.name].invoke(c.args)
+                t = tools_by_name.get(c.name)
+                if t is None:
+                    return f"[错误] 不存在名为 {c.name!r} 的工具"
+                try:
+                    return t.invoke(c.args)
+                except Exception as e:
+                    return f"[错误] 工具 {c.name} 执行失败: {e}"
 
             handler = base_tool
             for mw in reversed(mws):
@@ -123,7 +140,11 @@ def _wrap_model(mw, handler):
     return wrapped
 
 
-def _wrap_tool(mw, handler, call):
-    def wrapped():
-        return mw.wrap_tool_call(call, handler)
+def _wrap_tool(mw, handler, default_call):
+    def wrapped(c=None):
+        active_call = c if c is not None else default_call
+        return mw.wrap_tool_call(
+            active_call,
+            lambda override=None: handler(override if override is not None else active_call),
+        )
     return wrapped

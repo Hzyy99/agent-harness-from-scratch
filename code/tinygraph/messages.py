@@ -101,7 +101,7 @@ _MESSAGE_TYPES = {
 
 
 def revive(obj: Any) -> Any:
-    """递归地把 "带 __type__ 标记的 dict" 还原成消息 / ToolCall 对象。
+    """递归地把 "带 __type__ 标记的 dict" 还原成消息 / ToolCall / Send 对象。
 
     检查点经 JSON 序列化后,消息对象变成了 dict;恢复执行时需要还原回对象。
     这正是 "可移植检查点" 的关键一环:状态要能 序列化→存盘→读回→还原。
@@ -110,6 +110,10 @@ def revive(obj: Any) -> Any:
         return [revive(x) for x in obj]
     if isinstance(obj, dict):
         t = obj.get("__type__")
+        if t == "Send":
+            from .graph import Send
+
+            return Send(node=obj["node"], arg=revive(obj["arg"]))
         if t in _MESSAGE_TYPES:
             data = {k: revive(v) for k, v in obj.items() if k != "__type__"}
             if "tool_calls" in data:

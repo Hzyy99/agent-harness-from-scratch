@@ -31,8 +31,8 @@ from .models import (  # noqa: F401
     get_model,
     init_chat_model,
 )
-from .tools import Tool, tool  # noqa: F401
+from .tools import Tool, make_tool_search, tool  # noqa: F401
 from .events import Event  # noqa: F401
 from .context import ContextManager, estimate_tokens, load_memory_files  # noqa: F401
 from .loop import Agent, final_text  # noqa: F401
-from .toolkit import make_coding_tools  # noqa: F401
+from .toolkit import build_repo_map, make_coding_tools, make_repo_map_tool  # noqa: F401

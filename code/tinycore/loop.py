@@ -70,7 +70,6 @@ class Agent:
             messages.append(m)
             yield Event(ev.USER_MESSAGE, {"message": m})
 
-        model = self.model.bind_tools(list(self.tools))
         total = Usage()
         stop_reason = "max_turns"
 
@@ -90,7 +89,11 @@ class Agent:
                 messages = self.context.compact(messages, self.model)
                 yield Event(
                     ev.COMPACTION,
-                    {"before_tokens": before, "after_tokens": estimate_tokens(messages)},
+                    {
+                        "before_tokens": before,
+                        "after_tokens": estimate_tokens(messages),
+                        "messages": list(messages),
+                    },
                 )
             if self.context:
                 working = self.context.assemble(self.system_prompt, messages)
@@ -98,6 +101,10 @@ class Agent:
                 working = [SystemMessage(content=self.system_prompt)] + messages
             else:
                 working = list(messages)
+
+            # 每轮从 self.tools 取快照并绑定（浅拷贝 O(1)，支持 Tool Search 在上一轮动态追加新工具）
+            active_tools = list(self.tools)
+            model = self.model.bind_tools(active_tools)
 
             # ③ 模型决策（流式：先增量后全量）
             try:
@@ -129,7 +136,7 @@ class Agent:
                 yield Event(ev.TOOL_START, {"call": call})
             results = run_tool_calls(
                 ai.tool_calls,
-                {t.name: t for t in self.tools},
+                {t.name: t for t in active_tools},
                 gate=self.gate,
                 parallel=self.parallel_tools,
             )

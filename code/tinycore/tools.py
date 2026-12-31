@@ -159,3 +159,42 @@ def run_tool_calls(
         futures = [pool.submit(_execute_one, c, tools_by_name, gate) for c in calls]
         return [f.result() for f in futures]
 
+
+def make_tool_search(
+    deferred_tools: Sequence[Tool],
+    active_tools: List[Tool],
+    *,
+    max_hits: int = 5,
+) -> Tool:
+    """延迟工具加载（Tool Search）：当工具上百个时，不把全部 schema 预塞进上下文，
+    而是只挂这一个轻量检索工具；命中的工具会动态装入 ``active_tools``，下一轮立即可调。
+    """
+    catalog: Dict[str, Tool] = {t.name: t for t in deferred_tools}
+
+    @tool
+    def search_tools(query: str) -> str:
+        """按关键词搜索并激活扩展工具（支持工具名与功能描述匹配）。
+        当现有工具无法满足需求时，先用本工具检索相关能力；命中工具将在下一轮自动解锁。"""
+        terms = [w.lower() for w in query.strip().split() if w]
+        scored: List[ tuple[int, Tool] ] = []
+        for t in catalog.values():
+            hay = f"{t.name} {t.description}".lower()
+            score = sum(2 if w in t.name.lower() else 1 for w in terms if w in hay)
+            if score > 0 or not terms:
+                scored.append((score, t))
+        scored.sort(key=lambda item: (-item[0], item[1].name))
+        hits = [t for _, t in scored[:max_hits]]
+        if not hits:
+            return f"(未找到与 {query!r} 匹配的扩展工具)"
+        existing = {t.name for t in active_tools}
+        unlocked: List[str] = []
+        for t in hits:
+            if t.name not in existing:
+                active_tools.append(t)
+                existing.add(t.name)
+            unlocked.append(f"- {t.name}: {t.description.splitlines()[0][:80]}")
+        return "已解锁以下工具（下一轮可直接调用）：\n" + "\n".join(unlocked)
+
+    return search_tools
+
+

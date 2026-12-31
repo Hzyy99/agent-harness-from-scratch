@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from typing import Any, Dict, List, Optional
 
 from tinycore.tools import Tool
@@ -39,6 +40,7 @@ class MCPServerStdio:
         self.name = name
         self.proc: Optional[subprocess.Popen] = None
         self._id = 0
+        self._lock = threading.Lock()  # 并行工具调用时串行化 stdio 读写，防止响应错位或死锁
 
     # ---- 传输层：一行进、一行出 ----
 
@@ -48,25 +50,28 @@ class MCPServerStdio:
         self.proc.stdin.flush()
 
     def _request(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        self._id += 1
-        self._send({"jsonrpc": "2.0", "id": self._id, "method": method, "params": params or {}})
-        assert self.proc and self.proc.stdout
-        while True:  # 跳过 server 主动发来的通知，直到等到本次 id 的应答
-            line = self.proc.stdout.readline()
-            if not line:
-                raise MCPError(f"MCP server {self.name!r} 意外退出")
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue  # server 往 stdout 打了日志之类的脏东西，忽略
-            if msg.get("id") != self._id:
-                continue
-            if "error" in msg:
-                raise MCPError(f"{method} 失败: {msg['error'].get('message')}")
-            return msg.get("result")
+        with self._lock:
+            self._id += 1
+            req_id = self._id
+            self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}})
+            assert self.proc and self.proc.stdout
+            while True:  # 跳过 server 主动发来的通知，直到等到本次 id 的应答
+                line = self.proc.stdout.readline()
+                if not line:
+                    raise MCPError(f"MCP server {self.name!r} 意外退出")
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # server 往 stdout 打了日志之类的脏东西，忽略
+                if msg.get("id") != req_id:
+                    continue
+                if "error" in msg:
+                    raise MCPError(f"{method} 失败: {msg['error'].get('message')}")
+                return msg.get("result")
 
     def _notify(self, method: str) -> None:
-        self._send({"jsonrpc": "2.0", "method": method})
+        with self._lock:
+            self._send({"jsonrpc": "2.0", "method": method})
 
     # ---- 生命周期 ----
 
@@ -77,6 +82,8 @@ class MCPServerStdio:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self._request(
             "initialize",
@@ -91,7 +98,18 @@ class MCPServerStdio:
 
     def close(self) -> None:
         if self.proc:
+            for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
             self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=2)
             self.proc = None
 
     # ---- tools 能力 ----

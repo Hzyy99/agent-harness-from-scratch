@@ -37,15 +37,19 @@ class ToolCall:
 
 @dataclass
 class Usage:
-    """一次模型调用的 token 用量（provider 返回什么就记什么，记不到就是 0）。"""
+    """一次模型调用的 token 用量（统一口径：input_tokens 为当轮总输入，含缓存命中部分）。"""
 
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
     def __add__(self, other: Usage) -> Usage:
         return Usage(
             self.input_tokens + other.input_tokens,
             self.output_tokens + other.output_tokens,
+            self.cache_read_tokens + other.cache_read_tokens,
+            self.cache_write_tokens + other.cache_write_tokens,
         )
 
 
@@ -86,12 +90,15 @@ class HumanMessage(BaseMessage):
 class AIMessage(BaseMessage):
     """模型输出。``tool_calls`` 非空 = 请求调用工具；为空 = 最终回答。
 
-    **循环要不要继续，判据只有这一个。**（贯穿全书）
+    **内循环要不要继续，判据只有这一个。**（外循环还会叠加客观验证门禁，见第 10 章）
+    ``thinking`` / ``thinking_blocks`` 用于无损保留推理模型的交错思考内容与加密签名。
     """
 
     tool_calls: List[ToolCall] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     stop_reason: str = ""  # provider 报告的停止原因：end_turn / tool_use / max_tokens…
+    thinking: str = ""     # 思考文本（Claude thinking / DeepSeek reasoning_content）
+    thinking_blocks: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def role(self) -> str:

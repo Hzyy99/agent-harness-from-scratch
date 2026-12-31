@@ -13,12 +13,32 @@
 与内核的关系只有两条通道：事件流（出）与 gate（入）。
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .session import Session, SessionStore  # noqa: F401
 from .permissions import ALLOW, ASK, DENY, PermissionPolicy, PermissionRule  # noqa: F401
 from .hooks import HookManager, HookResult  # noqa: F401
 from .subagents import SubagentDef, make_task_tool  # noqa: F401
+from .teams import (  # noqa: F401
+    MailboxBus,
+    SharedTaskBoard,
+    TeammateDef,
+    TeamTask,
+    run_agent_team,
+)
 from .skills import Skill, load_skills, make_skill_tool, skills_section  # noqa: F401
 from .mcp import MCPServerStdio  # noqa: F401
+from .outer_loop import (  # noqa: F401
+    AgentInbox,
+    InboxItem,
+    RalphLoopReport,
+    SpecItem,
+    SpecLedger,
+    VerifiedRunOutcome,
+    VerifyResult,
+    run_ralph_loop,
+    run_verified_task,
+)
+from .sandbox import CredentialBroker, ExecutionSandbox, WorkspaceSandbox  # noqa: F401
+from .dreaming import DreamReport, MemoryPyramid  # noqa: F401
 from .harness import Harness, HarnessConfig  # noqa: F401

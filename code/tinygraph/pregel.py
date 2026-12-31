@@ -18,13 +18,15 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from .channels import Channel
 from .checkpoint import Checkpoint, new_checkpoint_id
-from .graph import END, START, StateGraph
-from .interrupt import GraphInterrupt
+from .graph import END, START, Send, StateGraph
+from .interrupt import Command, GraphInterrupt, clear_resume, set_resume
 from .messages import revive
+
+TaskSpec = Union[str, Send]
 
 
 class CompiledGraph:
@@ -82,7 +84,7 @@ class CompiledGraph:
         self,
         thread_id: str,
         channels: Dict[str, Channel],
-        next_nodes: List[str],
+        next_nodes: List[Any],
         parent_id: Optional[str],
         step: int,
     ) -> Checkpoint:
@@ -132,83 +134,104 @@ class CompiledGraph:
             if key in channels:
                 channels[key].update(writes[key])
 
-    def _plan(self, active: List[str]) -> List[str]:
-        """规划:从待激活节点里只留图中真实存在的节点名。
+    def _plan(self, active: List[TaskSpec]) -> List[TaskSpec]:
+        """规划:从待激活任务里只留图中真实存在的节点名或合法 Send 指令。"""
+        planned: List[TaskSpec] = []
+        for item in active:
+            if isinstance(item, Send) and item.node in self.graph.nodes:
+                planned.append(item)
+            elif isinstance(item, str) and item in self.graph.nodes:
+                planned.append(item)
+        return planned
 
-        过滤掉 START / END 等虚拟节点名,以及可能的拼写错误。空列表表示没东西可跑。
-        """
-        return [n for n in active if n in self.graph.nodes]
+    @staticmethod
+    def _task_name(task: TaskSpec) -> str:
+        return task.node if isinstance(task, Send) else task
 
     # ---- 执行一个超步 ----------------------------------------------------
-    def _run_superstep(self, tasks: List[str], channels: Dict[str, Channel]) -> Dict[str, List[Any]]:
-        """执行一个超步的所有任务,返回收集到的 writes。
+    def _run_superstep(
+        self, tasks: List[TaskSpec], channels: Dict[str, Channel]
+    ) -> Tuple[Dict[str, List[Any]], List[TaskSpec], Dict[int, bool]]:
+        """执行一个超步的所有任务,返回 (writes, dynamic_gotos, has_command_goto)。
 
-        - 先拍状态快照;每个节点都拿 dict(snapshot)--一份浅拷贝副本,保证并行
-          节点互不干扰地读状态。
-        - 单节点直接同步跑;多节点用线程池并行跑。
-        - 收集结果时按 tasks 原始顺序(而非完成顺序)遍历--再次保证可复现。
-        - 若节点内部调了 interrupt() 抛 GraphInterrupt,异常会一路冒泡到主循环
-          被捕获(本方法不处理)。
+        - 普通节点拿 ``dict(snapshot)`` 状态副本；``Send(node, arg)`` 拿独立的 ``dict(arg)``；
+        - 节点既可返回普通 ``dict`` 状态更新，也可返回 ``Command(update=..., goto=...)``；
+        - 多任务用线程池并行跑，收集结果时严格按 ``tasks`` 原始下标顺序遍历，保证确定性可复现。
         """
         snapshot = self._state_snapshot(channels)
         writes: Dict[str, List[Any]] = {}
+        dynamic_gotos: List[TaskSpec] = []
+        command_routed: Dict[int, bool] = {}
+
+        def _invoke_task(task: TaskSpec) -> Any:
+            if isinstance(task, Send):
+                return self.graph.nodes[task.node](dict(task.arg))
+            return self.graph.nodes[task](dict(snapshot))
+
         if len(tasks) == 1:
-            # 单节点:直接取出节点函数,传一份状态浅拷贝,拿回部分更新
-            updates = self.graph.nodes[tasks[0]](dict(snapshot))
-            self._collect_writes(updates, writes)
+            raw_results = [_invoke_task(tasks[0])]
         else:
-            # 多节点:开线程池并行。worker 数 = 任务数。
             with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-                # 字典推导:{Future 对象: 节点名}。pool.submit(fn, arg) 立即异步
-                # 提交任务并返回 Future;每个节点各拿一份 dict(snapshot) 浅拷贝。
-                futures = {
-                    pool.submit(self.graph.nodes[name], dict(snapshot)): name
-                    for name in tasks
-                }
-                # f.result() 阻塞等待该任务完成并取返回值;futures[f] 把它映射回节点名。
-                # 这里 results 已是 {节点名: updates}。
-                results = {futures[f]: f.result() for f in futures}
-                for name in tasks:                  # 按固定顺序收集 -> 可复现
-                    self._collect_writes(results[name], writes)
-        return writes
+                futures = [pool.submit(_invoke_task, t) for t in tasks]
+                raw_results = [f.result() for f in futures]
+
+        for idx, res in enumerate(raw_results):
+            if isinstance(res, Command):
+                self._collect_writes(res.update, writes)
+                if res.goto is not None:
+                    command_routed[idx] = True
+                    targets = res.goto if isinstance(res.goto, list) else [res.goto]
+                    for tgt in targets:
+                        if tgt != END:
+                            dynamic_gotos.append(tgt)
+            else:
+                self._collect_writes(res, writes)
+        return writes, dynamic_gotos, command_routed
 
     # ---- 解析边 ----------------------------------------------------------
-    # 这组方法决定 "下一批跑谁"。本简化引擎用【边】决定触发(不走 LangGraph
-    # 的 "订阅 channel + 比较版本号" 触发模型)。
+    # 这组方法决定 "下一批跑谁"。本简化引擎用【边 + 动态 Command/Send】决定触发。
 
-    def _resolve_next(self, node: str, state: Dict[str, Any]) -> List[str]:
-        """求一个节点的全部后继 = 固定边 + 条件边。
-
-        - 固定边(add_edge):edges[node] = [to, ...],无条件激活。
-        - 条件边(add_conditional_edges):branches[node] = (router, mapping)。
-          调 router(state) 拿路由结果(单个值或列表,支持扇出);返回值经 mapping
-          映射成真实节点名(mapping 没命中或无 mapping 则直接当节点名用)。
-          返回 END 表示该分支结束。
-        """
-        nxt: List[str] = []
-        # 1) 固定边:取该节点的所有无条件后继
+    def _resolve_next(self, node: str, state: Dict[str, Any]) -> List[TaskSpec]:
+        """求一个节点的全部后继 = 固定边 + 条件边（支持返回节点名或 Send 动态扇出）。"""
+        nxt: List[TaskSpec] = []
         for target in self.graph.edges.get(node, []):
             nxt.append(target)
-        # 2) 条件边:若有,调路由函数决定去向
         if node in self.graph.branches:
             router, mapping = self.graph.branches[node]
             result = router(state)
-            # 单值也包成 list,统一迭代;支持 router 一次返回多个目标(扇出)
             for c in (result if isinstance(result, list) else [result]):
-                nxt.append(mapping.get(c, c) if mapping else c)
+                if isinstance(c, Send):
+                    nxt.append(c)
+                else:
+                    nxt.append(mapping.get(c, c) if mapping else c)
         return nxt
 
-    def _next_active(self, tasks: List[str], state: Dict[str, Any]) -> List[str]:
-        """汇总所有刚执行节点的后继,得到下一批待激活节点。
+    def _next_active(
+        self,
+        tasks: List[TaskSpec],
+        state: Dict[str, Any],
+        dynamic_gotos: Optional[List[TaskSpec]] = None,
+        command_routed: Optional[Dict[int, bool]] = None,
+    ) -> List[TaskSpec]:
+        """汇总刚执行任务的后继（含 Command(goto=...) 与 Send 动态扇出）。
 
-        去掉 END(到终点),并去重(多个节点可能指向同一后继)。返回空 = 全部分支
-        已结束,主循环将退出。
+        普通节点名去重；``Send`` 实例代表独立的并行分片，全部保留不过滤重复节点名。
         """
-        out: List[str] = []
-        for name in tasks:
-            for target in self._resolve_next(name, state):
-                if target != END and target not in out:
+        out: List[TaskSpec] = []
+        routed = command_routed or {}
+        for idx, task in enumerate(tasks):
+            if routed.get(idx):
+                continue  # 该任务已通过 Command(goto=...) 显式指定去向
+            for target in self._resolve_next(self._task_name(task), state):
+                if target == END:
+                    continue
+                if isinstance(target, Send) or target not in out:
                     out.append(target)
+        for target in dynamic_gotos or ():
+            if target == END:
+                continue
+            if isinstance(target, Send) or target not in out:
+                out.append(target)
         return out
 
     # ---- 主循环 ----------------------------------------------------------
@@ -229,103 +252,95 @@ class CompiledGraph:
           - "values"  : 每步 yield 完整状态快照
           - "updates" : 每步 yield {__step__, nodes, state} 结构化进度
         """
-        from .interrupt import Command, set_resume
-
-        # 1) 取线程 id(一条独立执行线,如一个用户会话);缺省 "__default__"
+        # 1) 取线程 id 与可选的历史 checkpoint_id（用于时间旅行分叉续跑）
         thread_id = self._thread_id(config)
+        checkpoint_id = (config or {}).get("configurable", {}).get("checkpoint_id")
 
-        # 2) Command(resume=...) -> 把恢复值塞进全局盒子,再按 "从检查点恢复" 处理。
-        #    这个值稍后会被被中断的节点重跑时,从 interrupt() 里取到。
+        # 2) Command(resume=...) -> 把恢复值塞进线程局部上下文,再按 "从检查点恢复" 处理。
         if isinstance(input, Command):
-            set_resume(input.resume)
+            if input.has_resume:
+                set_resume(input.resume)
             input = None
 
-        # 3) 初始化:判出两个检查点标志,决定 "从哪起步"。
-        #    resume_cp:断点 / 中断恢复时,要接着跑的检查点
-        #    prior_cp  :input=dict 且该 thread 已有【已完成】检查点 -> 视为 "接着对话"
-        resume_cp = None
-        prior_cp = None
-        if input is None and self.checkpointer is not None:
-            # input=None:断点续跑 / 中断恢复。取最新检查点;没有就报错(没法恢复)。
-            resume_cp = self.checkpointer.get(thread_id)
-            if resume_cp is None:
-                raise ValueError(f"thread {thread_id} 没有可恢复的检查点")
-        elif isinstance(input, dict) and self.checkpointer is not None:
-            # input=dict:看是否已有历史。仅当历史检查点已执行完(next_nodes 为空)
-            # 才视为 "接着对话"。
-            prior = self.checkpointer.get(thread_id)
-            if prior is not None and not prior.next_nodes:
-                prior_cp = prior
+        try:
+            # 3) 初始化:判出两个检查点标志,决定 "从哪起步"。
+            resume_cp = None
+            prior_cp = None
+            if input is None and self.checkpointer is not None:
+                # input=None:断点续跑 / 中断恢复 / 时间旅行（若给了 checkpoint_id 则精确回到该历史点）
+                resume_cp = self.checkpointer.get(thread_id, checkpoint_id)
+                if resume_cp is None:
+                    raise ValueError(f"thread {thread_id} 没有可恢复的检查点")
+            elif isinstance(input, dict) and self.checkpointer is not None:
+                prior = self.checkpointer.get(thread_id, checkpoint_id)
+                if prior is not None and not prior.next_nodes:
+                    prior_cp = prior
 
-        # 4) 根据上面判出的标志,走三条路之一,确定 channels / active / steps / parent_id。
-        if resume_cp is not None:
-            # 路 A:断点 / 中断恢复。从检查点重建 channels;active 取它记录的 next_nodes
-            # (中断恢复时 next_nodes 正是被中断的节点 -> 会重跑);steps / parent_id 还原。
-            channels = self._channels_from_checkpoint(resume_cp)
-            active = list(resume_cp.next_nodes)
-            steps = resume_cp.step
-            parent_id = resume_cp.checkpoint_id
-        else:
-            if prior_cp is not None:
-                # 路 B:接着对话。从上轮结束状态起步,沿用 parent_id / steps。
-                channels = self._channels_from_checkpoint(prior_cp)
-                parent_id = prior_cp.checkpoint_id
-                steps = prior_cp.step
+            # 4) 根据上面判出的标志,走三条路之一,确定 channels / active / steps / parent_id。
+            if resume_cp is not None:
+                channels = self._channels_from_checkpoint(resume_cp)
+                active: List[TaskSpec] = list(revive(resume_cp.next_nodes))
+                steps = resume_cp.step
+                parent_id = resume_cp.checkpoint_id
             else:
-                # 路 C:全新开始。建空 channels,从第 0 步开始。
-                channels = self._fresh_channels()
-                parent_id = None
-                steps = 0
+                if prior_cp is not None:
+                    channels = self._channels_from_checkpoint(prior_cp)
+                    parent_id = prior_cp.checkpoint_id
+                    steps = prior_cp.step
+                else:
+                    channels = self._fresh_channels()
+                    parent_id = None
+                    steps = 0
 
-            # 路 B/C 都是从一个新的用户输入开始，必须先把 input 合并进历史，
-            # 再从 START 解析本轮 active；否则多轮对话没有下一步可执行。
-            init: Dict[str, List[Any]] = {}
-            self._collect_writes(input, init)
-            self._commit(channels, init)
-            active = self._resolve_next(START, self._state_snapshot(channels))
+                init: Dict[str, List[Any]] = {}
+                self._collect_writes(input, init)
+                self._commit(channels, init)
+                active = self._resolve_next(START, self._state_snapshot(channels))
 
-            # 初始检查点覆盖路 B/C，保证第一步执行前也能恢复。
-            if self.checkpointer is not None:
-                cp = self._make_checkpoint(thread_id, channels, active, parent_id, steps)
-                self.checkpointer.put(cp)
-                parent_id = cp.checkpoint_id
-
-        # 5) 超步循环:每轮 = 规划 -> 执行 -> (中断处理) -> 提交 -> 求下一批 -> 存档 -> 产出
-        while active:
-            steps += 1
-            if steps > self.recursion_limit:
-                raise RecursionError(f"超过最大超步数 {self.recursion_limit}")
-            tasks = self._plan(active)                  # 规划:滤出真实节点
-            if not tasks:
-                break
-
-            try:
-                writes = self._run_superstep(tasks, channels)     # 执行这批节点
-            except GraphInterrupt as gi:
-                # 节点抛出中断:不当错误处理。存检查点--其 next_nodes 仍是 tasks
-                # (指向被中断的节点),所以下次恢复会重跑该节点;然后 yield 中断值
-                # 给外部(如等人审批),return 结束本次执行。
                 if self.checkpointer is not None:
-                    cp = self._make_checkpoint(thread_id, channels, tasks, parent_id, steps)
+                    cp = self._make_checkpoint(thread_id, channels, active, parent_id, steps)
                     self.checkpointer.put(cp)
-                yield {"__interrupt__": gi.value}
-                return
+                    parent_id = cp.checkpoint_id
 
-            self._commit(channels, writes)                        # 提交:按确定性顺序合并
-            state_now = self._state_snapshot(channels)            # 拍当前状态
-            active = self._next_active(tasks, state_now)          # 求下一批(空则循环结束)
+            # 5) 超步循环:每轮 = 规划 -> 执行 -> (中断处理) -> 提交 -> 求下一批 -> 存档 -> 产出
+            while active:
+                steps += 1
+                if steps > self.recursion_limit:
+                    raise RecursionError(f"超过最大超步数 {self.recursion_limit}")
+                tasks = self._plan(active)
+                if not tasks:
+                    break
 
-            # 存档:每个超步存一个检查点,parent_id 指向上一个 -> 串成链,支持时间旅行
-            if self.checkpointer is not None:
-                cp = self._make_checkpoint(thread_id, channels, active, parent_id, steps)
-                self.checkpointer.put(cp)
-                parent_id = cp.checkpoint_id
+                try:
+                    writes, dyn_gotos, cmd_routed = self._run_superstep(tasks, channels)
+                except GraphInterrupt as gi:
+                    if self.checkpointer is not None:
+                        cp = self._make_checkpoint(thread_id, channels, tasks, parent_id, steps)
+                        self.checkpointer.put(cp)
+                    yield {"__interrupt__": gi.value}
+                    return
 
-            # 流式产出:每跑完一个超步 yield 一次,调用方能边跑边看
-            if stream_mode == "values":
-                yield state_now
-            else:
-                yield {"__step__": steps, "nodes": tasks, "state": state_now}
+                self._commit(channels, writes)
+                state_now = self._state_snapshot(channels)
+                active = self._next_active(tasks, state_now, dyn_gotos, cmd_routed)
+
+                if self.checkpointer is not None:
+                    cp = self._make_checkpoint(thread_id, channels, active, parent_id, steps)
+                    self.checkpointer.put(cp)
+                    parent_id = cp.checkpoint_id
+
+                if stream_mode == "values":
+                    yield state_now
+                else:
+                    node_names = [self._task_name(t) for t in tasks]
+                    yield {
+                        "__step__": steps,
+                        "nodes": node_names,
+                        "updates": writes,
+                        "state": state_now,
+                    }
+        finally:
+            clear_resume()
 
     def invoke(
         self,

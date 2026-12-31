@@ -101,10 +101,13 @@ def main() -> None:
         try:
             for e in h.run(prompt, session_id=session_id):
                 render(e)
-            session_id = h.last_session.id  # 本轮之后固定在同一会话上继续
         except KeyboardInterrupt:
-            print(f"\n{YELLOW}[已请求中断]{RESET}")
-            h.agent.interrupt()
+            print(f"\n{YELLOW}[已中断当前执行]{RESET}")
+            if hasattr(h, "agent"):
+                h.agent.interrupt()
+        finally:
+            if hasattr(h, "last_session"):
+                session_id = h.last_session.id  # 即使首轮中途 Ctrl+C，也保住当前会话 id
     h.close()
 
 

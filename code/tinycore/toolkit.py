@@ -16,13 +16,90 @@
 """
 from __future__ import annotations
 
+import ast
 import fnmatch
 import os
 import re
 import subprocess
-from typing import List
+from typing import List, Optional
 
 from .tools import Tool, tool
+
+
+def _check_python_syntax(path: str, text: str) -> Optional[str]:
+    """ACI 即时诊断：对 .py 文件做零开销 AST 语法检查，省去模型盲跑一轮才发现低级语法错误。"""
+    if not path.endswith(".py"):
+        return None
+    try:
+        ast.parse(text, filename=path)
+        return None
+    except SyntaxError as e:
+        return f"\n⚠ [ACI 语法诊断] {path}:{e.lineno}:{e.offset or 0} SyntaxError: {e.msg}"
+
+
+def build_repo_map(root: str, max_files: int = 60) -> str:
+    """构建工作区 Python 代码结构骨架图（Repo Map：模块 → 类 / 函数签名）。
+
+    相比盲目 grep，Repo Map 用几百 token 给模型一张全局地图，知道"什么符号在哪个文件第几行"。
+    """
+    root = os.path.realpath(root)
+    lines: List[str] = []
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in (".git", "__pycache__", "node_modules", ".venv")
+        )
+        for fn in sorted(filenames):
+            if not fn.endswith(".py"):
+                continue
+            fp = os.path.join(dirpath, fn)
+            rel = os.path.relpath(fp, root).replace("\\", "/")
+            try:
+                with open(fp, "r", encoding="utf-8") as f:
+                    tree = ast.parse(f.read(), filename=rel)
+            except Exception:
+                lines.append(f"{rel} (语法解析跳过)")
+                continue
+            symbols: List[str] = []
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    methods = [
+                        n.name
+                        for n in node.body
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    ]
+                    m_str = f" [{', '.join(methods[:8])}]" if methods else ""
+                    symbols.append(f"  L{node.lineno:<4d} class {node.name}{m_str}")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    args = [a.arg for a in node.args.args]
+                    symbols.append(f"  L{node.lineno:<4d} def {node.name}({', '.join(args)})")
+            lines.append(rel)
+            lines.extend(symbols or ["  (无顶层类或函数)"])
+            count += 1
+            if count >= max_files:
+                lines.append(f"…(仅展示前 {max_files} 个 Python 文件)")
+                return "\n".join(lines)
+    return "\n".join(lines) or "(工作区暂无 Python 文件)"
+
+
+def make_repo_map_tool(root: str) -> Tool:
+    """将 Repo Map 包装为可按需调用的工具。"""
+    root = os.path.realpath(root)
+
+    @tool
+    def repo_map(subpath: str = ".") -> str:
+        """获取工作区（或指定子目录）的代码结构骨架图：列出每个 .py 文件的类与函数签名及行号。
+        接手陌生代码库时优先调用它建立全局地图，再按行号用 read_file 精读。"""
+        target = os.path.realpath(os.path.join(root, subpath))
+        try:
+            inside = os.path.commonpath([root, target]) == root
+        except ValueError:
+            inside = False
+        if not inside:
+            raise PermissionError(f"路径越出工作区: {subpath!r}")
+        return build_repo_map(target)
+
+    return repo_map
 
 
 def make_coding_tools(
@@ -31,15 +108,20 @@ def make_coding_tools(
     bash_timeout: int = 60,
     max_output_chars: int = 8_000,
     enable_bash: bool = True,
+    enable_syntax_check: bool = True,
 ) -> List[Tool]:
     """构造一套锁定在 ``root`` 工作区的编码工具。"""
     root = os.path.realpath(root)
     os.makedirs(root, exist_ok=True)
 
     def _resolve(path: str) -> str:
-        """路径 jail：任何解析结果越出 root 一律拒绝（软链接目标也参与检查）。"""
+        """路径 jail：任何解析结果越出 root 一律拒绝（软链接目标与 Windows 跨盘符均检查）。"""
         p = os.path.realpath(os.path.join(root, path))
-        if p != root and not p.startswith(root + os.sep):
+        try:
+            inside = os.path.commonpath([root, p]) == root
+        except ValueError:
+            inside = False
+        if not inside:
             raise PermissionError(f"路径越出工作区: {path!r}")
         return p
 
@@ -63,7 +145,8 @@ def make_coding_tools(
         os.makedirs(os.path.dirname(p) or root, exist_ok=True)
         with open(p, "w", encoding="utf-8") as f:
             f.write(content)
-        return f"已写入 {path}（{len(content)} 字符）"
+        diag = _check_python_syntax(path, content) if enable_syntax_check else None
+        return f"已写入 {path}（{len(content)} 字符）" + (diag or "")
 
     @tool
     def edit_file(path: str, old: str, new: str) -> str:
@@ -77,9 +160,11 @@ def make_coding_tools(
             raise ValueError(f"未找到要替换的内容（old 与文件不一致）: {old[:80]!r}")
         if n > 1:
             raise ValueError(f"old 在文件中出现 {n} 次，无法唯一定位，请扩大片段")
+        updated = text.replace(old, new, 1)
         with open(p, "w", encoding="utf-8") as f:
-            f.write(text.replace(old, new, 1))
-        return f"已编辑 {path}"
+            f.write(updated)
+        diag = _check_python_syntax(path, updated) if enable_syntax_check else None
+        return f"已编辑 {path}" + (diag or "")
 
     @tool
     def list_dir(path: str = ".") -> str:

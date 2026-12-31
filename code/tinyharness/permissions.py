@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import posixpath
 import shlex
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
@@ -34,7 +35,12 @@ DEFAULT_RISK: Dict[str, str] = {
     "list_dir": "read",
     "glob_files": "read",
     "grep": "read",
+    "repo_map": "read",
     "read_skill": "read",
+    "search_tools": "read",
+    "check_mail": "read",
+    "send_mail": "write",
+    "write_note": "write",
     "todo_write": "write",
     "write_file": "write",
     "edit_file": "write",
@@ -68,9 +74,11 @@ _NESTED_SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "powershell
 
 
 def _shell_segments(command: str) -> Optional[List[str]]:
-    """保守地拆出 shell 命令段；无法证明安全时返回 None。"""
+    """保守地拆出 shell 命令段；遇到换行、变量/命令替换、重定向或嵌套 shell 等无法证明安全的形式一律返回 None。"""
+    if "\n" in command or "\r" in command:
+        return None
     command = command.strip()
-    if not command or "$(" in command or "`" in command:
+    if not command or "$" in command or "`" in command:
         return None
 
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
@@ -108,7 +116,17 @@ def _shell_segments(command: str) -> Optional[List[str]]:
     return segments
 
 
+_PATH_TARGET_TOOLS = {"read_file", "write_file", "edit_file", "list_dir", "repo_map"}
+
+
 def _invocation_inner(call: ToolCall) -> str:
+    """提取用于规则匹配的目标串：文件类工具提取规范化后的路径（使 ``write_file(*.env)`` 真正生效），
+    其余工具提取 ``invocation_summary`` 括号内的部分。"""
+    if call.name in _PATH_TARGET_TOOLS:
+        raw_path = call.args.get("path") or call.args.get("subpath")
+        if isinstance(raw_path, str) and raw_path.strip():
+            norm = posixpath.normpath(raw_path.strip().replace("\\", "/"))
+            return norm
     summary = invocation_summary(call)
     return summary[len(call.name) + 1 : -1]
 
@@ -148,8 +166,12 @@ class PermissionPolicy:
     audit: List[Tuple[str, str]] = field(default_factory=list)  # (调用摘要, 最终决定)
 
     def _check_inner(self, call: ToolCall, inner: str) -> Tuple[str, str]:
-        for rule in self.rules:  # 规则优先，先命中先生效
-            if rule.tool == call.name and rule._matches_inner(inner):
+        # 黑名单（DENY）整体优先于白名单（ALLOW），防止宽泛放行规则意外穿透禁令
+        for rule in self.rules:
+            if rule.action == DENY and rule.tool == call.name and rule._matches_inner(inner):
+                return DENY, f"命中规则 {rule.tool}({rule.pattern})→deny"
+        for rule in self.rules:
+            if rule.action != DENY and rule.tool == call.name and rule._matches_inner(inner):
                 return rule.action, f"命中规则 {rule.tool}({rule.pattern})→{rule.action}"
         level = self.risk.get(call.name, "exec")
         action = _MODE_TABLE.get(self.mode, _MODE_TABLE["ask"]).get(level, ASK)

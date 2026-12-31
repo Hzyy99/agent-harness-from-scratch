@@ -1,6 +1,6 @@
 # R5 · 重建 Agent 抽象层
 
-> 📍 **深入篇 · 路线 B(图运行时)** —— 本章原为两层教程的第 6 章,现编号 R5;章内小节号(6.x)保持原状。文中「第 0 章」「第 1 章」指主线章节;本篇代码使用 `code/tinygraph` + `code/tinyagent`(与主线 `tinycore` 概念同构,仅 usage 等生产字段有出入)。从主线来的读者建议先读 [第 10 章·桥](../harness/10-第二条路线-图运行时.md) 与 [R0-深入篇导读](R0-深入篇导读.md)。
+> 📍 **深入篇 · 路线 B(图运行时)** —— 本章原为两层教程的第 6 章,现编号 R5;章内小节号(6.x)保持原状。文中「第 0 章」「第 1 章」指主线章节;本篇代码使用 `code/tinygraph` + `code/tinyagent`。从主线来的读者建议先读 [第 12 章·桥与合流](../harness/12-第二条路线-图运行时与合流.md) 与 [R0-深入篇导读](R0-深入篇导读.md)。
 
 
 > 前五章造出了通用运行时 `tinygraph`。但它太底层——每写一个 Agent 都要手动搭"model 节点 ↔ tools 节点"的图。本章在运行时之上建造 `tinyagent`(对应 LangChain 1.0):一个 `create_agent(model, tools)` 工厂,自动搭好那张标准 Agent 图,并直接继承前五章的全部能力(检查点、中断、流式)。本章示例对接真实模型,需配好 `TINYAGENT_MODEL` 与 key。
@@ -116,7 +116,18 @@ class Agent:
         return result
 
     def stream(self, input, config=None, stream_mode="updates"):
-        return self._compiled.stream(input, config, stream_mode=stream_mode)
+        for mw in self._middleware:
+            input = mw.before_agent(input) or input
+        last_state = None
+        for ev in self._compiled.stream(input, config, stream_mode=stream_mode):
+            if stream_mode == "values" and isinstance(ev, dict) and "__interrupt__" not in ev:
+                last_state = ev
+            elif isinstance(ev, dict) and "state" in ev:
+                last_state = ev["state"]
+            yield ev
+        if last_state is not None:
+            for mw in reversed(self._middleware):
+                last_state = mw.after_agent(last_state) or last_state
 
     def get_state(self, config):
         return self._compiled.get_state(config)

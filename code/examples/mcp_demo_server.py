@@ -13,7 +13,13 @@
     {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add","arguments":{"a":1,"b":2}}}
 """
 import json
+import os
 import sys
+
+if os.name == "nt":
+    for _s in (sys.stdin, sys.stdout):
+        if _s is not None and hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
 
 TOOLS = [
     {

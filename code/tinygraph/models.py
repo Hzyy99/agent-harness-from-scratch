@@ -22,6 +22,7 @@ API key 通过环境变量读取(``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY`` /
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 from typing import Any, Dict, List, Sequence, Tuple
@@ -44,12 +45,10 @@ class BaseChatModel:
     """
 
     def bind_tools(self, tools: Sequence[Tool]) -> "BaseChatModel":
-        """绑定一组工具,让模型在 invoke 时把它们的 schema 传给底层 API。
-
-        返回 self(链式调用),并把工具记在 ``self._tools`` 上。
-        """
-        self._tools = list(tools)
-        return self
+        """返回绑定了工具集的新视图（浅拷贝），避免多节点/子图共享模型实例时互相覆盖。"""
+        bound = copy.copy(self)
+        bound._tools = list(tools)
+        return bound
 
     def invoke(self, messages: Messages) -> AIMessage:
         """输入消息历史,返回一条 AIMessage(纯文本或带 tool_calls)。"""
@@ -73,14 +72,24 @@ class BaseChatModel:
 
 
 def _to_anthropic(messages: Messages) -> Tuple[str, List[Dict[str, Any]]]:
-    """把内部消息转成 (system 文本, Anthropic messages 列表)。"""
+    """把内部消息转成 (system 文本, Anthropic messages 列表)。
+
+    同一轮并行工具调用产生的多条连续 ToolMessage 必须合并进同一条 user 消息，
+    否则 Anthropic API 会因连续 user 角色或缺少配对 tool_result 返回 400。
+    """
     system_text = ""
     out: List[Dict[str, Any]] = []
     for m in messages:
         if isinstance(m, SystemMessage):
-            system_text += (("\n" if system_text else "") + m.content)
+            system_text += ("\n" if system_text else "") + m.content
         elif isinstance(m, HumanMessage):
-            out.append({"role": "user", "content": m.content})
+            if out and out[-1]["role"] == "user":
+                prev = out[-1]["content"]
+                blocks = [{"type": "text", "text": prev}] if isinstance(prev, str) else list(prev)
+                blocks.append({"type": "text", "text": m.content})
+                out[-1]["content"] = blocks
+            else:
+                out.append({"role": "user", "content": m.content})
         elif isinstance(m, AIMessage):
             blocks: List[Dict[str, Any]] = []
             if m.content:
@@ -89,21 +98,23 @@ def _to_anthropic(messages: Messages) -> Tuple[str, List[Dict[str, Any]]]:
                 blocks.append(
                     {"type": "tool_use", "id": c.id, "name": c.name, "input": c.args}
                 )
-            out.append({"role": "assistant", "content": blocks})
+            out.append({"role": "assistant", "content": blocks or m.content})
         elif isinstance(m, ToolMessage):
-            # 工具结果以 tool_result block 放进一条 user 消息
-            out.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": m.tool_call_id,
-                            "content": m.content,
-                        }
-                    ],
-                }
-            )
+            tr_block = {
+                "type": "tool_result",
+                "tool_use_id": m.tool_call_id,
+                "content": m.content,
+            }
+            if out and out[-1]["role"] == "user":
+                prev = out[-1]["content"]
+                blocks = [{"type": "text", "text": prev}] if isinstance(prev, str) else list(prev)
+                idx = 0
+                while idx < len(blocks) and blocks[idx].get("type") == "tool_result":
+                    idx += 1
+                blocks.insert(idx, tr_block)
+                out[-1]["content"] = blocks
+            else:
+                out.append({"role": "user", "content": [tr_block]})
     return system_text, out
 
 

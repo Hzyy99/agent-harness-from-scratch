@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 from typing import Any, Callable, Dict, Iterator, List, Sequence, Tuple, Union
@@ -38,8 +39,10 @@ class BaseChatModel:
     """所有聊天模型的统一接口。上层（循环、harness）只依赖这几个方法。"""
 
     def bind_tools(self, tools: Sequence[Tool]) -> "BaseChatModel":
-        self._tools = list(tools)
-        return self
+        """返回绑定了指定工具集的新视图（浅拷贝），不原地修改共享模型实例。"""
+        bound = copy.copy(self)
+        bound._tools = list(tools)
+        return bound
 
     def invoke(self, messages: Messages) -> AIMessage:
         raise NotImplementedError
@@ -111,6 +114,39 @@ class FakeModel(BaseChatModel):
 #   3. 工具结果是 user 消息里的 tool_result block（没有独立 "tool" 角色）。
 
 
+def _append_anthropic_user_block(
+    out: List[Dict[str, Any]], block: Dict[str, Any], *, is_tool_result: bool = False
+) -> None:
+    """将 user 侧内容块并入 Anthropic 消息列表。
+
+    Anthropic Messages API 有两条严格约束：
+    1. 角色必须 user / assistant 严格交替，不能出现连续两条 user 消息；
+    2. 同一轮并行工具调用的所有 tool_result 必须合并在紧随其后的**同一条** user 消息中，
+       且全部排在该消息的任何 text 块之前。
+    """
+    if out and out[-1]["role"] == "user":
+        prev = out[-1]["content"]
+        if isinstance(prev, str):
+            blocks: List[Dict[str, Any]] = (
+                [{"type": "text", "text": prev}] if prev else []
+            )
+        else:
+            blocks = list(prev)
+        if is_tool_result:
+            idx = 0
+            while idx < len(blocks) and blocks[idx].get("type") == "tool_result":
+                idx += 1
+            blocks.insert(idx, block)
+        else:
+            blocks.append(block)
+        out[-1]["content"] = blocks
+    else:
+        if is_tool_result:
+            out.append({"role": "user", "content": [block]})
+        else:
+            out.append({"role": "user", "content": block["text"]})
+
+
 def _to_anthropic(messages: Messages) -> Tuple[str, List[Dict[str, Any]]]:
     system_text = ""
     out: List[Dict[str, Any]] = []
@@ -118,29 +154,28 @@ def _to_anthropic(messages: Messages) -> Tuple[str, List[Dict[str, Any]]]:
         if isinstance(m, SystemMessage):
             system_text += ("\n" if system_text else "") + m.content
         elif isinstance(m, HumanMessage):
-            out.append({"role": "user", "content": m.content})
+            _append_anthropic_user_block(
+                out, {"type": "text", "text": m.content}, is_tool_result=False
+            )
         elif isinstance(m, AIMessage):
-            blocks: List[Dict[str, Any]] = []
+            blocks: List[Dict[str, Any]] = [dict(b) for b in m.thinking_blocks]
             if m.content:
                 blocks.append({"type": "text", "text": m.content})
             for c in m.tool_calls:
                 blocks.append(
                     {"type": "tool_use", "id": c.id, "name": c.name, "input": c.args}
                 )
-            out.append({"role": "assistant", "content": blocks})
+            out.append({"role": "assistant", "content": blocks or m.content})
         elif isinstance(m, ToolMessage):
-            out.append(
+            _append_anthropic_user_block(
+                out,
                 {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": m.tool_call_id,
-                            "content": m.content,
-                            "is_error": m.is_error,
-                        }
-                    ],
-                }
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id,
+                    "content": m.content,
+                    "is_error": m.is_error,
+                },
+                is_tool_result=True,
             )
     return system_text, out
 
@@ -153,6 +188,7 @@ class AnthropicChatModel(BaseChatModel):
         model: str = "claude-sonnet-5",
         max_tokens: int = 4096,
         api_key: str | None = None,
+        enable_caching: bool = True,
         **kwargs: Any,
     ) -> None:
         import anthropic  # 延迟导入：没装也不影响其他实现
@@ -162,6 +198,7 @@ class AnthropicChatModel(BaseChatModel):
         )
         self.model = model
         self.max_tokens = max_tokens
+        self.enable_caching = enable_caching
         self.kwargs = kwargs
         self._tools: List[Tool] = []
 
@@ -171,28 +208,90 @@ class AnthropicChatModel(BaseChatModel):
             {"name": t.name, "description": t.description, "input_schema": t.parameters}
             for t in self._bound_tools
         ]
+        # 前缀缓存断点（tools → system → 最新历史锚点，最多用 3 个断点，兼容 anthropic>=0.40）
+        if self.enable_caching:
+            if tools_param:
+                tools_param[-1] = {
+                    **tools_param[-1],
+                    "cache_control": {"type": "ephemeral"},
+                }
+            if msgs:
+                last_msg = dict(msgs[-1])
+                c = last_msg.get("content")
+                if isinstance(c, str) and c:
+                    last_msg["content"] = [
+                        {"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}
+                    ]
+                    msgs[-1] = last_msg
+                elif isinstance(c, list) and c:
+                    blocks = [dict(b) for b in c]
+                    blocks[-1]["cache_control"] = {"type": "ephemeral"}
+                    last_msg["content"] = blocks
+                    msgs[-1] = last_msg
+
         p: Dict[str, Any] = dict(
             model=self.model, max_tokens=self.max_tokens, messages=msgs, **self.kwargs
         )
         if system_text:
-            p["system"] = system_text
+            if self.enable_caching:
+                p["system"] = [
+                    {
+                        "type": "text",
+                        "text": system_text,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            else:
+                p["system"] = system_text
         if tools_param:
             p["tools"] = tools_param
         return p
 
     @staticmethod
     def _from_response(resp: Any) -> AIMessage:
-        text, tool_calls = "", []
+        text, thinking = "", ""
+        thinking_blocks: List[Dict[str, Any]] = []
+        tool_calls: List[ToolCall] = []
         for block in resp.content:
-            if block.type == "text":
+            btype = getattr(block, "type", "")
+            if btype == "text":
                 text += block.text
-            elif block.type == "tool_use":
+            elif btype == "tool_use":
                 tool_calls.append(ToolCall(block.name, dict(block.input), block.id))
+            elif btype == "thinking":
+                t_str = getattr(block, "thinking", "")
+                thinking += t_str
+                thinking_blocks.append(
+                    {
+                        "type": "thinking",
+                        "thinking": t_str,
+                        "signature": getattr(block, "signature", ""),
+                    }
+                )
+            elif btype == "redacted_thinking":
+                thinking_blocks.append(
+                    {
+                        "type": "redacted_thinking",
+                        "data": getattr(block, "data", ""),
+                    }
+                )
+        u = resp.usage
+        cache_read = getattr(u, "cache_read_input_tokens", 0) or 0
+        cache_write = getattr(u, "cache_creation_input_tokens", 0) or 0
+        # Anthropic 的 input_tokens 仅统计未命中缓存的尾部；加上缓存读写才等于当轮总输入
+        total_in = (getattr(u, "input_tokens", 0) or 0) + cache_read + cache_write
         return AIMessage(
             content=text,
             tool_calls=tool_calls,
             stop_reason=resp.stop_reason or "",
-            usage=Usage(resp.usage.input_tokens, resp.usage.output_tokens),
+            usage=Usage(
+                total_in,
+                getattr(u, "output_tokens", 0) or 0,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+            ),
+            thinking=thinking,
+            thinking_blocks=thinking_blocks,
         )
 
     def invoke(self, messages: Messages) -> AIMessage:
@@ -215,23 +314,25 @@ def _to_openai(messages: Messages) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for m in messages:
         if isinstance(m, AIMessage) and m.tool_calls:
-            out.append(
-                {
-                    "role": "assistant",
-                    "content": m.content or None,
-                    "tool_calls": [
-                        {
-                            "id": c.id,
-                            "type": "function",
-                            "function": {
-                                "name": c.name,
-                                "arguments": json.dumps(c.args, ensure_ascii=False),
-                            },
-                        }
-                        for c in m.tool_calls
-                    ],
-                }
-            )
+            entry: Dict[str, Any] = {
+                "role": "assistant",
+                "content": m.content or None,
+                "tool_calls": [
+                    {
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": json.dumps(c.args, ensure_ascii=False),
+                        },
+                    }
+                    for c in m.tool_calls
+                ],
+            }
+            # DeepSeek / Kimi / Qwen 等思考模型在工具调用轮次强制要求原样回传 reasoning_content
+            if m.thinking:
+                entry["reasoning_content"] = m.thinking
+            out.append(entry)
         elif isinstance(m, ToolMessage):
             out.append(
                 {"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content}
@@ -280,6 +381,21 @@ class OpenAIChatModel(BaseChatModel):
             p["tools"] = tools_param
         return p
 
+    @staticmethod
+    def _extract_openai_usage(u: Any) -> Usage:
+        if not u:
+            return Usage()
+        details = getattr(u, "prompt_tokens_details", None)
+        cached = getattr(details, "cached_tokens", 0) or 0
+        # DeepSeek 等兼容接口用 prompt_cache_hit_tokens 报告缓存命中
+        if not cached:
+            cached = getattr(u, "prompt_cache_hit_tokens", 0) or 0
+        return Usage(
+            u.prompt_tokens or 0,
+            u.completion_tokens or 0,
+            cache_read_tokens=cached,
+        )
+
     def invoke(self, messages: Messages) -> AIMessage:
         resp = self.client.chat.completions.create(**self._params(messages))
         msg = resp.choices[0].message
@@ -287,12 +403,14 @@ class OpenAIChatModel(BaseChatModel):
             ToolCall(tc.function.name, json.loads(tc.function.arguments or "{}"), tc.id)
             for tc in (msg.tool_calls or [])
         ]
-        usage = Usage(resp.usage.prompt_tokens, resp.usage.completion_tokens) if resp.usage else Usage()
+        usage = self._extract_openai_usage(resp.usage)
+        thinking = getattr(msg, "reasoning_content", None) or ""
         return AIMessage(
             content=msg.content or "",
             tool_calls=tool_calls,
             stop_reason=resp.choices[0].finish_reason or "",
             usage=usage,
+            thinking=thinking,
         )
 
     def stream(self, messages: Messages) -> Iterator[StreamItem]:
@@ -301,20 +419,24 @@ class OpenAIChatModel(BaseChatModel):
         params = self._params(messages)
         params["stream"] = True
         params["stream_options"] = {"include_usage": True}
-        text, finish, usage = "", "", Usage()
+        text, thinking, finish, usage = "", "", "", Usage()
         calls: Dict[int, Dict[str, Any]] = {}
         for chunk in self.client.chat.completions.create(**params):
             if chunk.usage:
-                usage = Usage(chunk.usage.prompt_tokens, chunk.usage.completion_tokens)
+                usage = self._extract_openai_usage(chunk.usage)
             if not chunk.choices:
                 continue
             choice = chunk.choices[0]
             if choice.finish_reason:
                 finish = choice.finish_reason
             delta = choice.delta
-            if delta and delta.content:
-                text += delta.content
-                yield delta.content
+            if delta:
+                rc = getattr(delta, "reasoning_content", None)
+                if rc:
+                    thinking += rc
+                if delta.content:
+                    text += delta.content
+                    yield delta.content
             for tc in (delta.tool_calls or []) if delta else []:
                 slot = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
                 if tc.id:
@@ -327,7 +449,13 @@ class OpenAIChatModel(BaseChatModel):
             ToolCall(s["name"], json.loads(s["args"] or "{}"), s["id"] or f"call_{i}")
             for i, s in sorted(calls.items())
         ]
-        yield AIMessage(content=text, tool_calls=tool_calls, stop_reason=finish, usage=usage)
+        yield AIMessage(
+            content=text,
+            tool_calls=tool_calls,
+            stop_reason=finish,
+            usage=usage,
+            thinking=thinking,
+        )
 
 
 # ===========================================================================

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from .channels import Reducer, last_value
@@ -17,10 +18,24 @@ from .channels import Reducer, last_value
 START = "__start__"
 END = "__end__"
 
-# 节点函数签名: (state: dict) -> dict(部分状态更新)
-NodeFn = Callable[[Dict[str, Any]], Dict[str, Any]]
-# 条件路由函数签名: (state: dict) -> 下一个节点名 / END / 它们的列表
-RouterFn = Callable[[Dict[str, Any]], Union[str, List[str]]]
+
+@dataclass
+class Send:
+    """动态 Map-Reduce 扇出指令（对应 ``langgraph.types.Send``，R7 章）。
+
+    编译期不知道要并行跑多少个分支时，条件边或 ``Command(goto=...)`` 可在运行时返回
+    ``[Send("worker", {"item": x}), ...]``：引擎会在同一超步并行启动多个 ``worker``
+    实例，每个实例拿到各自独立的 ``arg`` 输入字典，产出统一经 Channel Reducer 归并。
+    """
+
+    node: str
+    arg: Dict[str, Any]
+
+
+# 节点函数签名: (state: dict) -> dict(部分状态更新) 或 Command(update=..., goto=...)
+NodeFn = Callable[[Dict[str, Any]], Any]
+# 条件路由函数签名: (state: dict) -> 下一个节点名 / END / Send / 它们的列表
+RouterFn = Callable[[Dict[str, Any]], Union[str, Send, List[Any]]]
 
 class StateGraph:
     def __init__(self, schema: Dict[str, Reducer]) -> None:

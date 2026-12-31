@@ -54,6 +54,7 @@ class MCPServerStdio:
         self.name = name
         self.proc: Optional[subprocess.Popen] = None
         self._id = 0
+        self._lock = threading.Lock()    # ★ 并行工具调用时保护 stdio 管道,防串包死锁
 
     # ---- 传输层:一行进、一行出 ----
     def _send(self, msg: Dict[str, Any]) -> None:
@@ -61,45 +62,53 @@ class MCPServerStdio:
         self.proc.stdin.flush()          # ← 不 flush,对面永远读不到
 
     def _request(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        self._id += 1
-        self._send({"jsonrpc": "2.0", "id": self._id, "method": method,
-                    "params": params or {}})
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise MCPError(f"MCP server {self.name!r} 意外退出")   # ① 死进程要报
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue        # ② server 往 stdout 打了日志等脏东西:跳过
-            if msg.get("id") != self._id:
-                continue        #    server 主动发的通知:本教学版直接略过
-            if "error" in msg:
-                raise MCPError(f"{method} 失败: {msg['error'].get('message')}")
-            return msg.get("result")
+        with self._lock:
+            self._id += 1
+            req_id = self._id
+            self._send({"jsonrpc": "2.0", "id": req_id, "method": method,
+                        "params": params or {}})
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    raise MCPError(f"MCP server {self.name!r} 意外退出")   # ① 死进程要报
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue        # ② server 往 stdout 打了日志等脏东西:跳过
+                if msg.get("id") != req_id:
+                    continue        #    server 主动发的通知:本教学版直接略过
+                if "error" in msg:
+                    raise MCPError(f"{method} 失败: {msg['error'].get('message')}")
+                return msg.get("result")
 
     def _notify(self, method: str) -> None:
-        self._send({"jsonrpc": "2.0", "method": method})   # 通知:无 id,不等应答
+        with self._lock:
+            self._send({"jsonrpc": "2.0", "method": method})   # 通知:无 id,不等应答
 ```
 
-传输层就这些:一个"往管道写一行"(`_send`),一个"等到属于我的那行应答"(`_request` 里的 while 循环)。接着是生命周期——9.2 节的三步握手在此落成代码:
+传输层就这些,但别漏看 `self._lock`:第 2 章的执行器默认**多线程并行执行**同一轮的多个工具调用!如果模型同一轮并发调了同一个 MCP server 的两个工具,而 `_request` 没有加锁,线程 A 可能在 `readline()` 时把属于线程 B 的应答读出来当成"id 不匹配的通知"直接扔掉——线程 B 就会永远卡死在 `readline()` 上。一把互斥锁让同一子进程的请求-应答严格排队,彻底消灭这个并发死锁坑。接着是生命周期——9.2 节的三步握手在此落成代码(显式指定 `encoding="utf-8"`,避免 Windows 默认 GBK 控制台在对接真实 Node/Rust MCP server 时报编码错误):
 
 ```python
     # ---- 生命周期:9.2 的三步在此落码 ----
     def start(self) -> "MCPServerStdio":
         self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, text=True)
+                                     stderr=subprocess.DEVNULL, text=True,
+                                     encoding="utf-8", errors="replace")
         self._request("initialize", {"protocolVersion": PROTOCOL_VERSION,
                                      "capabilities": {},
                                      "clientInfo": {"name": "tinyharness",
-                                                    "version": "0.2"}})
+                                                    "version": "0.3"}})
         self._notify("notifications/initialized")
         return self
 
     def close(self) -> None:
         if self.proc:
+            for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if pipe is not None:
+                    pipe.close()
             self.proc.terminate()
+            self.proc.wait(timeout=2)
             self.proc = None
 ```
 
@@ -199,7 +208,24 @@ MCP 把"接工具"变容易的同时,把第 6 章的威胁模型放大了一圈,
 - **最小授权。** 远端工具默认不进白名单;按 server 前缀配置权限(上一节的规则);read 类才考虑放行。
 - **注意"合法工具的危险组合"。** 一个能读私有数据的工具 + 一个能对外发请求的工具,同时在场就构成外泄通道——即使两者各自无害。这类组合风险,静态规则很难穷尽,纵深防御(第 6 章的沙箱层)再次成为兜底。
 
-(协议还有 resources——server 暴露可读数据源、prompts——server 提供 prompt 模板,以及 HTTP 传输、OAuth 授权。结构与 tools 同构,用到时读官方 spec 即可,我们的客户端骨架直接可扩。)
+(协议还有 resources——server 暴露可读数据源、prompts——server 提供 prompt 模板。结构与 tools 同构,我们的客户端骨架直接可扩。)
+
+## 9.6b 2026 协议演进全景:Streamable HTTP、Elicitation、Tasks 与 AAIF
+
+手写完 `stdio + tools`,你已经吃透了本地进程级 MCP 的九成功力。但如果你去读 2025 下半年至 2026 年最新的企业级远程 MCP 规范,会看到四个高频新词——这里用大白话一次把它们定位清楚,以后读官方文档零障碍:
+
+1. **传输层升级:无状态 `Streamable HTTP` 取代旧版 `HTTP+SSE`**
+   本地 CLI 起一个子进程用 `stdio` 最省事;但云端多实例部署时,旧版要求客户端长连接挂着一条有状态的 SSE 流,负载均衡器一重启会话就断。新版 **Streamable HTTP**(至 2026 年稳定规范已全面转向**无状态请求/响应核心**)让每次 `HTTP POST` 自描述携带协议元信息与路由头(`Mcp-Method` 等),普通 API 网关能直接做轮询负载均衡、限流与 OAuth 2.1 鉴权,需要流式进度时按需升级响应为 `text/event-stream`。
+2. **中途向人提问:`Elicitation`(多轮征询)**
+   远端工具执行到一半发现缺信息(比如订票 server 需要用户选座位偏好,或需要完成首次 OAuth 授权),怎么办?规范提供两种严格区分的模式:
+   - **Form 模式**:server 返回 `input_required` 与一段 JSON Schema 表单定义,客户端渲染给用户填写后重发请求;**规范严禁通过 Form 模式索取密码或 API Key**(防密钥流经客户端/模型上下文)。
+   - **URL 模式**:涉及支付、OAuth 登录等敏感凭据时,server 返回外部安全链接让用户在浏览器里带外完成,凭据全程不碰 Agent。
+3. **结构化输出与交互卡片:`Structured Content` & `MCP Apps`**
+   `tools/call` 除了返回给模型读的 `content` 文本块,还可以声明 `outputSchema` 并返回类型严格的 `structuredContent` JSON(供下游代码直接消费),甚至附带 **MCP Apps** 交互式前端组件在聊天窗口里渲染可视化图表与操作面板。
+4. **跨小时异步长活:`Tasks`(持久化任务句柄)**
+   跑 CI 构建、大数据导出不可能让一条 HTTP 请求干等半小时。开启 `Tasks` 扩展后,server 立即返回一个带 `taskId` 和状态(`working / input_required / completed / failed`)的凭据;客户端哪怕断网重启,也能凭 `taskId` 轮询进度或补交输入。
+5. **开放治理终局:Linux 基金会 AAIF(南北向 MCP × 东西向 A2A)**
+   2025 年底 Linux 基金会成立 **Agentic AI Foundation(AAIF)**,把三大核心标准收归中立治理:Anthropic 捐献的 **MCP** 负责**南北向**(Agent 向下接工具与数据),Google 捐献并融合 IBM ACP 的 **A2A(Agent2Agent)** 负责**东西向**(不同公司、不同框架的 Agent 之间通过 Agent Card 互相发现并委派任务),OpenAI 捐献的 **AGENTS.md** 负责仓库级指令约定。工具与多智能体互操作的"协议混战"至此尘埃落定。
 
 ## 9.7 组装:Harness 门面,九章零件各就各位
 
@@ -438,7 +464,7 @@ Tool(name=f"mcp__{self.name}__{tool_name}", description=..., parameters=inputSch
 
 ### 对照验收
 
-手敲 demo server JSON;`test_mcp`;闭包踩踏实验;`test_harness_end_to_end` + 全量 `smoke.py`。
+手敲 `mcp_demo_server.py` 四行裸 JSON 体验协议;运行 `python code/smoke.py`(自动执行 `test_mcp_parallel_thread_safety_and_harness_end_to_end`,同时验证多线程并发调 MCP Server 不串包与 `Harness` 五面端到端落盘)。
 
 ## 9.10 自测
 
@@ -472,8 +498,10 @@ N 个 Agent 应用 × M 个工具源的平方级集成成本。机制:工具源�
 - **Harness 门面 = 纯组装**:一个 gate(钩子∘权限)、一堆工具(本地+技能+MCP+task)、一个上下文、一个会话仓库;L3 只许走门面。mini_code 130 行点亮——**你的 harness 工程完工了**。
 - **源码阅读顺序**:`_request`/`as_tools` → `Harness.__init__` ①–⑤ → `run` 恢复与钩子 → mini_code 只做皮。
 
-主线到此闭环。剩下两章是"抬头看路":第 10 章算清循环路线与图运行时的账,第 11 章带着你写完的这两套代码去对照真实框架的源码。
+单机交互式 Harness 到此闭环!但如果你让 `mini_code` 晚上独自加班重构十个模块,很快会撞上新的天花板:模型经常"自以为改好了"提前停机、跑上百轮后上下文渐渐腐烂、沙箱里的密钥怕被提示注入偷走、积累两周的笔记开始前后打架。
+
+接下来两章,我们迈进 **2026 年底最新一代的自治架构**:第 10 章手写 **Loop 工程**(外部验证门禁、Spec 账本驱动的 Ralph Loop 与异步收件箱),第 11 章手写 **脑手分离沙箱、零凭据网关与离线"做梦"记忆整合**。
 
 ---
 
-← [08-子代理与多智能体](08-子代理与多智能体.md) | 下一章 → [10-第二条路线-图运行时](10-第二条路线-图运行时.md)
+← [08-子代理与多智能体](08-子代理与多智能体.md) | 下一章 → [10-Loop工程-验证门禁与自治闭环](10-Loop工程-验证门禁与自治闭环.md)

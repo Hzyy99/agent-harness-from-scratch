@@ -76,12 +76,18 @@ class Session:
     def messages(self) -> Messages:
         """从事件日志重放出对话历史（resume 的地基）。
 
-        细节：末尾若停着"带 tool_calls 的 AI 消息 + 不完整的工具结果"
-        （崩在工具执行中途），把这半轮裁掉——恢复点必须是合法的消息边界。
+        两个关键不变量：
+        1. 若日志中发生过 ``compaction``（且携带压缩后的 messages），从最近一次压缩点起算——
+           原始事件仍完整保留在 JSONL 中供审计，但恢复会话不必重复压缩或撑爆窗口；
+        2. 末尾若停着"带 tool_calls 的 AI 消息 + 不完整的工具结果"或孤儿工具结果
+           （崩在工具执行中途），把这半轮裁掉——恢复点必须是合法的消息边界。
         """
-        msgs: Messages = [
-            e.data["message"] for e in self.events() if e.type in _MESSAGE_EVENTS
-        ]
+        msgs: Messages = []
+        for e in self.events():
+            if e.type == ev.COMPACTION and isinstance(e.data.get("messages"), list):
+                msgs = list(e.data["messages"])
+            elif e.type in _MESSAGE_EVENTS:
+                msgs.append(e.data["message"])
         while msgs:
             last = msgs[-1]
             calls = getattr(last, "tool_calls", None)
@@ -89,14 +95,14 @@ class Session:
                 msgs.pop()
                 continue
             if getattr(last, "role", "") == "tool":
-                # 工具结果凑不齐一整批也要裁（找到它所属的 AI 消息一并检查）
+                # 工具结果凑不齐一整批（或前方根本没有配对 AI 消息）也要一并裁掉
                 i = len(msgs) - 1
                 while i >= 0 and msgs[i].role == "tool":
                     i -= 1
                 need = {c.id for c in getattr(msgs[i], "tool_calls", [])} if i >= 0 else set()
                 got = {m.tool_call_id for m in msgs[i + 1 :]}
-                if need and need != got:
-                    del msgs[i:]
+                if not need or need != got:
+                    del msgs[max(i, 0) :]
                     continue
             break
         return msgs

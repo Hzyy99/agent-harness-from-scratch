@@ -8,7 +8,15 @@ import _config  # noqa: F401
 
 from tinycore import Agent, AIMessage, FakeModel, ToolCall, final_text, tool
 from tinycore.models import BaseChatModel
-from tinyharness import SubagentDef, make_task_tool
+from tinyharness import (
+    MailboxBus,
+    SharedTaskBoard,
+    SubagentDef,
+    TeammateDef,
+    TeamTask,
+    make_task_tool,
+    run_agent_team,
+)
 
 
 @tool
@@ -87,6 +95,32 @@ def main():
     parent2.invoke("检查三个数据库")
     dt = time.time() - t0
     print(f"  耗时 {dt:.2f}s(串行要 0.9s+);结果保序: {final_text(parent2.last_messages)[:60]}")
+
+    # ---- 第三幕:Agent Teams——共享依赖任务板 + 队友点对点发信协同 ----
+    print("\n== Agent Teams:共享依赖任务板(DAG) + 点对点邮箱协同 ==")
+    board = SharedTaskBoard([
+        TeamTask("t1", "设计用户接口", "定义 /users 返回字段并通知前端队友", assignee="backend"),
+        TeamTask("t2", "对接前端列表", "按后端通知的契约渲染用户列表", deps=("t1",), assignee="frontend"),
+    ])
+    bus = MailboxBus()
+    backend_mate = TeammateDef(
+        name="backend",
+        system_prompt="后端开发",
+        model=FakeModel([
+            [ToolCall("send_mail", {"to": "frontend", "message": "GET /users 返回 {id, role}"})],
+            "后端接口 /users 已就绪。",
+        ]),
+    )
+    frontend_mate = TeammateDef(
+        name="frontend",
+        system_prompt="前端开发",
+        model=FakeModel([
+            lambda msgs: f"前端已按来信契约完成适配（收到上下文：{msgs[-1].content.splitlines()[-1]}）"
+        ]),
+    )
+    finished = run_agent_team([backend_mate, frontend_mate], board, bus, parallel=False)
+    for t in finished:
+        print(f"  [{t.status}] {t.id}({t.owner}): {t.result}")
 
 
 if __name__ == "__main__":

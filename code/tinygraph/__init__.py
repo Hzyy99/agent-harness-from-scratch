@@ -6,7 +6,8 @@ from .checkpoint import (
     InMemorySaver,
     SqliteSaver,
 )
-from .graph import END, START, StateGraph
+from .func import entrypoint, task
+from .graph import END, START, Send, StateGraph
 from .interrupt import Command, GraphInterrupt, interrupt
 from .messages import (
     AIMessage,
@@ -36,7 +37,10 @@ __all__ = [
     "SqliteSaver",
     "END",
     "START",
+    "Send",
     "StateGraph",
+    "entrypoint",
+    "task",
     "Command",
     "GraphInterrupt",
     "interrupt",

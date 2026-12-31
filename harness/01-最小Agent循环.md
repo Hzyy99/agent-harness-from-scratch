@@ -47,13 +47,19 @@ class ToolCall:
 # tinycore/messages.py
 @dataclass
 class Usage:
-    """一次模型调用的 token 用量(provider 返回什么就记什么,记不到就是 0)。"""
+    """一次模型调用的 token 用量(统一口径:input_tokens 为当轮总输入,含缓存命中部分)。"""
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0      # 命中前缀缓存的输入 token(通常享 1 折计费,第 3 章详解)
+    cache_write_tokens: int = 0     # 新写入前缀缓存的 token
 
     def __add__(self, other: "Usage") -> "Usage":     # 支持 total += ai.usage 逐轮累计
-        return Usage(self.input_tokens + other.input_tokens,
-                     self.output_tokens + other.output_tokens)
+        return Usage(
+            self.input_tokens + other.input_tokens,
+            self.output_tokens + other.output_tokens,
+            self.cache_read_tokens + other.cache_read_tokens,
+            self.cache_write_tokens + other.cache_write_tokens,
+        )
 ```
 
 然后是消息基类。所有消息共享两样东西:文本内容 `content` 和唯一 `id`(id 在第 5 章的日志去重、UI 的消息定位里都有用,现在先按惯例带上):
@@ -100,10 +106,12 @@ class HumanMessage(BaseMessage):
 
 @dataclass
 class AIMessage(BaseMessage):
-    """模型输出。tool_calls 非空 = 请求调用工具;为空 = 最终回答。"""
+    """模型输出。tool_calls 非空 = 请求调用工具;为空 = 本轮内循环回答完毕。"""
     tool_calls: List[ToolCall] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)   # 本次调用的 token 账单
     stop_reason: str = ""    # provider 报告的停止原因:end_turn / tool_use / max_tokens…
+    thinking: str = ""       # 推理模型的思考文本(Claude thinking / DeepSeek reasoning_content)
+    thinking_blocks: List[Dict[str, Any]] = field(default_factory=list)  # 原样保留带 signature 的思考块
 
     @property
     def role(self) -> str:
@@ -145,11 +153,11 @@ Messages = List[BaseMessage]
 
 三个设计点值得停下来看,它们贯穿全书:
 
-**第一,`AIMessage` 同时持有 `content` 和 `tool_calls`。** 模型每次输出只有两种形态:`tool_calls` 非空——"我还需要调这些工具";为空——"我可以回答了"。**整个循环要不要继续,判据只有这一个:`tool_calls` 是否为空。** 请记住这句话,第 6、8 章乃至深入篇的条件边,用的都是同一个判据。
+**第一,`AIMessage` 同时持有 `content` 和 `tool_calls`。** 模型每次输出只有两种形态:`tool_calls` 非空——"我还需要调这些工具";为空——"我这一轮说完了"。**内循环(Inner Loop)要不要继续,判据只有这一个:`tool_calls` 是否为空。**(第 10 章讲 Loop 工程时你会看到:模型说完了不代表活真干对了,还会在外层套一道客观测试门禁——内循环靠模型决策推进,外循环靠客观验证把关。)
 
 **第二,`ToolMessage.tool_call_id` 回指 `ToolCall.id`。** 模型一轮发多个调用、框架并行执行完,靠这个 id 配对"哪条结果回应哪次调用"。它的作用和取餐号一样:一次点了三杯咖啡,取餐凭号对单,不然分不清谁是谁的。丢了它,三个城市的天气结果回来,模型不知道哪个是北京的。
 
-**第三,`usage` 与 `stop_reason` 不是锦上添花。** `usage` 记录每次调用花了多少 token——第 3 章的上下文压缩、第 6 章的预算控制都要靠它决策,**测不到就管不了**;`stop_reason` 区分"模型说完了"和"模型被 max_tokens 掐断了",后者你往往需要特殊处理。旧教程和很多入门实现都省了这两个字段,生产 harness 一个都不能省。
+**第三,`usage`(含缓存)、`stop_reason` 与 `thinking_blocks` 一个都不能省。** `usage` 记录每次调用花了多少 token、其中多少命中了前缀缓存——第 3 章的上下文压缩和成本优化全靠它,**测不到就管不了**;`stop_reason` 区分"模型说完了"和"模型被 max_tokens 掐断了";`thinking` 与 `thinking_blocks` 则是 2026 年推理模型(Claude 交错思考、DeepSeek/Qwen/Kimi 思考模式)的刚需——**推理模型在多轮调工具时强制要求把上一轮的思考块及加密签名(`signature` / `reasoning_content`)一字不改回传,丢掉它第二轮 API 会直接报 `HTTP 400`**。很多旧教程省掉了这几个字段,一接当代旗舰模型就踩坑。
 
 ### 序列化:消息必须能无损往返
 
@@ -223,9 +231,10 @@ def from_jsonable(obj: Any) -> Any:
 ```python
 # tinycore/models.py
 class BaseChatModel:
-    def bind_tools(self, tools):      # 告诉模型有哪些工具可用
-        self._tools = list(tools)
-        return self
+    def bind_tools(self, tools):      # 返回绑定了工具集的新视图(浅拷贝!)
+        bound = copy.copy(self)
+        bound._tools = list(tools)
+        return bound
 
     def invoke(self, messages) -> AIMessage:      # 一次拿全量
         raise NotImplementedError
@@ -236,6 +245,8 @@ class BaseChatModel:
             yield ai.content
         yield ai
 ```
+
+注意 `bind_tools` 里的 `copy.copy(self)`——绝不能偷懒写成 `self._tools = list(tools); return self` 原地修改!为什么?第 8 章主代理和子代理经常**共用同一个模型实例**,但子代理只有只读小工具箱。如果 `bind_tools` 原地改 `self._tools`,子代理一跑完,主代理手里的 `edit_file`、`bash` 就全被覆盖没了!返回浅拷贝让它们共享底层 HTTP 连接池,同时各自拥有互不干扰的 `_tools` 视图。
 
 上层(循环、harness)只依赖这三个方法,从头到尾不知道底层是谁。换厂商,上层一行不改——这是整个框架保持厂商无关的根基。`stream` 的契约("先 `str` 增量,最后一项是完整 `AIMessage`")第 4 章才真正用到,但默认实现值得现在看一眼:**不支持流式的模型自动退化为一次性输出**,消费者的写法永远统一。
 
@@ -311,41 +322,62 @@ Action Input: 北京
 
 三处差异一目了然:**system 的位置**(独立参数 vs 普通消息)、**工具调用的载体**(assistant 内容里的 `tool_use` 块 vs `tool_calls` 字段,且后者的参数是 JSON 字符串)、**工具结果的角色**(装进 user 消息的 `tool_result` 块 vs 独立的 `tool` 角色)。这就是为什么不能有一个"通用转换",必须每家一个翻译函数。
 
-### Anthropic 实现:翻译函数 + 模型类,一行不少
+### Anthropic 实现:并行结果合并 + 思考签名保留 + 前缀缓存
 
-先写翻译函数——它把我们的消息列表翻成上面第一种线格式:
+写 Anthropic 翻译函数时,有两个**新手手写框架十有八九会栽跟头的真实 API 硬约束**,必须一次写对:
+
+1. **同一轮多个工具结果必须合并进同一条 `user` 消息。** 假设模型一轮并行发了两个工具调用(查北京、查上海),我们的 `messages` 里会紧挨着躺两条 `ToolMessage`。如果你每见一条 `ToolMessage` 就单独往列表里塞一条 `{"role": "user", ...}`,Anthropic API 会当场返回 `400 Bad Request`——因为它严格要求 `user / assistant` 角色交替,且上一条 `assistant` 请求的所有 `tool_use_id` 必须在**紧接着的那一条 `user` 消息里一次性全部交齐**(且 `tool_result` 块必须排在任何 `text` 块前面)。
+2. **`thinking` 块与加密签名(`signature`)必须原样回传。** 开启交错推理(Extended / Interleaved Thinking)时,Claude 会在 `tool_use` 前先吐一个带 `signature` 的 `thinking` 块。下一轮喂回工具结果时,必须把这个块原封不动放在 `assistant` 消息最前面带回去,否则同样报 `400`。
+
+看把这两条约束一次处理干净的完整翻译函数:
 
 ```python
 # tinycore/models.py
+def _append_anthropic_user_block(out, block, *, is_tool_result=False):
+    """若末尾已是 user 消息则合并进同一条(tool_result 排在 text 前),保证角色严格交替。"""
+    if out and out[-1]["role"] == "user":
+        prev = out[-1]["content"]
+        blocks = ([{"type": "text", "text": prev}] if prev else []) if isinstance(prev, str) else list(prev)
+        if is_tool_result:
+            idx = 0
+            while idx < len(blocks) and blocks[idx].get("type") == "tool_result":
+                idx += 1
+            blocks.insert(idx, block)
+        else:
+            blocks.append(block)
+        out[-1]["content"] = blocks
+    else:
+        out.append({"role": "user", "content": [block] if is_tool_result else block["text"]})
+
+
 def _to_anthropic(messages: Messages) -> Tuple[str, List[Dict[str, Any]]]:
     """内部消息 → (system 文本, Anthropic messages 列表)。"""
     system_text = ""
     out: List[Dict[str, Any]] = []
     for m in messages:
         if isinstance(m, SystemMessage):
-            system_text += ("\n" if system_text else "") + m.content   # ① 抽出去当参数
+            system_text += ("\n" if system_text else "") + m.content   # ① 抽出去当独立参数
         elif isinstance(m, HumanMessage):
-            out.append({"role": "user", "content": m.content})
+            _append_anthropic_user_block(out, {"type": "text", "text": m.content})
         elif isinstance(m, AIMessage):
-            blocks: List[Dict[str, Any]] = []
+            blocks: List[Dict[str, Any]] = [dict(b) for b in m.thinking_blocks]  # 原样带回思考块与签名
             if m.content:
                 blocks.append({"type": "text", "text": m.content})
             for c in m.tool_calls:                                     # ② 调用 → tool_use 块
                 blocks.append({"type": "tool_use", "id": c.id,
                                "name": c.name, "input": c.args})
-            out.append({"role": "assistant", "content": blocks})
-        elif isinstance(m, ToolMessage):
-            out.append({                                               # ③ 结果 → user 里的
-                "role": "user",                                        #    tool_result 块
-                "content": [{"type": "tool_result",
-                             "tool_use_id": m.tool_call_id,
-                             "content": m.content,
-                             "is_error": m.is_error}],
-            })
+            out.append({"role": "assistant", "content": blocks or m.content})
+        elif isinstance(m, ToolMessage):                               # ③ 多条结果自动归并进同一条 user
+            _append_anthropic_user_block(
+                out,
+                {"type": "tool_result", "tool_use_id": m.tool_call_id,
+                 "content": m.content, "is_error": m.is_error},
+                is_tool_result=True,
+            )
     return system_text, out
 ```
 
-然后是模型类。把"拼参数"和"解响应"拆成两个小方法,是为了第 4 章的流式版能复用它们:
+然后是模型类。注意 `_params` 里顺手埋下了 `cache_control={"type": "ephemeral"}`(前缀缓存断点,第 3 章细算这笔省下 90% 成本的经济账),而 `_from_response` 把 `input_tokens` 统一折算为"未缓存尾部 + 缓存命中 + 缓存新建"的总和——因为 Anthropic 原始返回的 `input_tokens` 不含缓存部分,不折算会导致第 3 章低估窗口占用:
 
 ```python
 # tinycore/models.py
@@ -353,36 +385,64 @@ class AnthropicChatModel(BaseChatModel):
     """Anthropic 原生 API(pip install anthropic + ANTHROPIC_API_KEY)。"""
 
     def __init__(self, model="claude-sonnet-5", max_tokens=4096,
-                 api_key=None, **kwargs):
+                 api_key=None, enable_caching=True, **kwargs):
         import anthropic                       # 延迟导入:没装也不影响其他实现
         self.client = anthropic.Anthropic(
             api_key=api_key or os.environ.get("ANTHROPIC_API_KEY"))
-        self.model, self.max_tokens, self.kwargs = model, max_tokens, kwargs
+        self.model, self.max_tokens = model, max_tokens
+        self.enable_caching, self.kwargs = enable_caching, kwargs
         self._tools: List[Tool] = []
 
-    def _params(self, messages):               # 拼请求参数(invoke 与 stream 共用)
+    def _params(self, messages):               # 拼请求参数(invoke 与 stream 共用,默认开启前缀缓存)
         system_text, msgs = _to_anthropic(messages)
         tools_param = [{"name": t.name, "description": t.description,
                         "input_schema": t.parameters} for t in self._bound_tools]
-        p = dict(model=self.model, max_tokens=self.max_tokens,
-                 messages=msgs, **self.kwargs)
+        if self.enable_caching:
+            if tools_param:
+                tools_param[-1] = {**tools_param[-1], "cache_control": {"type": "ephemeral"}}
+            if msgs:
+                last_msg = dict(msgs[-1])
+                c = last_msg.get("content")
+                if isinstance(c, str) and c:
+                    last_msg["content"] = [{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]
+                    msgs[-1] = last_msg
+                elif isinstance(c, list) and c:
+                    blocks = [dict(b) for b in c]
+                    blocks[-1]["cache_control"] = {"type": "ephemeral"}
+                    last_msg["content"] = blocks
+                    msgs[-1] = last_msg
+        p = dict(model=self.model, max_tokens=self.max_tokens, messages=msgs, **self.kwargs)
         if system_text:
-            p["system"] = system_text
+            p["system"] = ([{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}]
+                           if self.enable_caching else system_text)
         if tools_param:
             p["tools"] = tools_param
         return p
 
     @staticmethod
-    def _from_response(resp) -> AIMessage:     # 解响应(invoke 与 stream 共用)
-        text, tool_calls = "", []
+    def _from_response(resp) -> AIMessage:     # 解响应:保留文本、tool_use、thinking 签名与缓存账单
+        text, thinking, thinking_blocks, tool_calls = "", "", [], []
         for block in resp.content:
-            if block.type == "text":
+            btype = getattr(block, "type", "")
+            if btype == "text":
                 text += block.text
-            elif block.type == "tool_use":
+            elif btype == "tool_use":
                 tool_calls.append(ToolCall(block.name, dict(block.input), block.id))
+            elif btype == "thinking":
+                t_str = getattr(block, "thinking", "")
+                thinking += t_str
+                thinking_blocks.append({"type": "thinking", "thinking": t_str,
+                                        "signature": getattr(block, "signature", "")})
+            elif btype == "redacted_thinking":
+                thinking_blocks.append({"type": "redacted_thinking", "data": getattr(block, "data", "")})
+        u = resp.usage
+        c_read = getattr(u, "cache_read_input_tokens", 0) or 0
+        c_write = getattr(u, "cache_creation_input_tokens", 0) or 0
+        total_in = (getattr(u, "input_tokens", 0) or 0) + c_read + c_write
         return AIMessage(content=text, tool_calls=tool_calls,
                          stop_reason=resp.stop_reason or "",
-                         usage=Usage(resp.usage.input_tokens, resp.usage.output_tokens))
+                         usage=Usage(total_in, getattr(u, "output_tokens", 0) or 0, c_read, c_write),
+                         thinking=thinking, thinking_blocks=thinking_blocks)
 
     def invoke(self, messages) -> AIMessage:
         return self._from_response(self.client.messages.create(**self._params(messages)))
@@ -444,7 +504,9 @@ class OpenAIChatModel(BaseChatModel):
                          stop_reason=resp.choices[0].finish_reason or "", usage=usage)
 ```
 
-两个 ★ 标记的是同一件事的两面,也是新手第一坑:OpenAI 线格式里工具参数是 **JSON 字符串**——发出去要 `json.dumps`,收回来要 `json.loads`。漏掉后者,`call.args` 是个字符串,`tools_by_name[call.name].invoke(call.args)` 会在 `func(**args)` 处炸出一个莫名其妙的 `TypeError`。另外注意 `arguments or "{}"`:个别兼容服务在无参调用时返回空串,裸 `json.loads("")` 直接异常。
+两个 ★ 标记的是同一件事的两面,也是新手第一坑:OpenAI 线格式里工具参数是 **JSON 字符串**——发出去要 `json.dumps`,收回来要 `json.loads`。漏掉后者,`call.args` 是个字符串,`tools_by_name[call.name].invoke(call.args)` 会在 `func(**args)` 处炸出一个莫名其妙的 `TypeError`。另外注意两处 2026 实战细节:
+- **思考模型的 `reasoning_content` 回传**:仓库完整版的 `_to_openai` 在 `m.thinking` 非空时会附带 `"reasoning_content": m.thinking`。DeepSeek(`deepseek-reasoner`)、Kimi、Qwen 等开源/国产思考模型在工具调用轮次里强制校验这一字段,漏传会在第 2 轮直接报 `400`。
+- **Chat Completions vs OpenAI Responses API**:OpenAI 官方自家的 Agents SDK 底层默认已转向新一代有状态/原生推理项的 **Responses API**(`client.responses.create`),而第三方兼容生态(DeepSeek / Qwen / Kimi / vLLM / LiteLLM)的最大公约数仍是 `/chat/completions`。因此 `OpenAIChatModel` 用 Chat Completions 一份代码通吃整个兼容生态;若专门深度绑定 OpenAI GPT-5 原生内置搜索与加密推理项,照同样契约加一个 `OpenAIResponsesModel` 只需几十行——上层循环依然零改动。
 
 两家实现并排看,骨架完全一致:**拼工具 schema → 翻译消息 → 调 API → 解回统一的 AIMessage**。差异被关在 `_to_anthropic`/`_to_openai` 两个纯函数里。翻译函数的角色像出国用的电源转换头:各国插座标准不同,但你的设备只有一种插头——设备不改,换国家只换转换头。以后要接新厂商,照这个骨架抄一份翻译函数即可。
 
@@ -499,7 +561,7 @@ model = FakeModel(script=[
 ])
 ```
 
-别把它当成"没有 key 的妥协"。它是理解本章最重要的一件教具:**模型在循环里无非就是"给一串消息,回一条消息"的函数**——FakeModel 把这个函数的智能拧到零,循环、配对、终止判据全都照常工作。智能是这个函数的品质,不是循环的结构。这也是工程上的测试哲学(第 11 章展开):机制用桩模型钉死,能力才用真模型评。
+别把它当成"没有 key 的妥协"。它是理解本章最重要的一件教具:**模型在循环里无非就是"给一串消息,回一条消息"的函数**——FakeModel 把这个函数的智能拧到零,循环、配对、终止判据全都照常工作。智能是这个函数的品质,不是循环的结构。这也是工程上的测试哲学(第 13 章展开):机制用桩模型钉死,能力才用真模型评。
 
 ### 工厂:字符串选型 + 环境变量收口
 
@@ -771,7 +833,7 @@ Agent 回答: 北京今天 5°C 且有风,建议穿厚外套加围巾。
 - **过程是黑盒**。`run_agent` 只在最后 return 一次,中间十几秒发生了什么外面看不见,更别说打断它、中途补一句话 → **第 4 章**。
 - **无法托管**。进程一退历史就没了;模型想删文件没人拦得住;想挂个自动化逻辑无处可挂 → **第 5-9 章(Harness 篇)**。
 
-顺带交代另一条路:这个循环还有一组更深的结构性局限——并行写入的确定性合并、回到历史任意一步、细粒度重试。Harness 路线用"事件日志 + 消息边界"解决了其中一部分,另一部分是**图运行时**(家族 B)的主场。第 10 章把这笔账算清楚;性急的读者可以从 [深入篇 R1](../graph/R1-循环的局限.md) 直接进入那条线——它只依赖本章的四个模块。
+顺带交代另一条路:这个循环还有一组更深的结构性局限——并行写入的确定性合并、回到历史任意一步、细粒度重试。Harness 路线用"事件日志 + 消息边界"解决了其中一部分,另一部分是**图运行时**(家族 B)的主场。第 12 章把这笔账算清楚;性急的读者可以从 [深入篇 R1](../graph/R1-循环的局限.md) 直接进入那条线——它只依赖本章的四个模块。
 
 ## 1.7 动手:把本章抄成代码(验收标准)
 
@@ -1014,7 +1076,7 @@ if isinstance(obj, BaseMessage):
 
 <details><summary>想清楚再展开</summary>
 
-能:一切**机制**验证——循环结构、工具执行与配对、并行、权限拦截、会话读写、子代理编排,因为这些只依赖"消息进、消息出"的契约。不能:一切**智能**验证——模型会不会选对工具、参数填得对不对、回答质量如何。机制用桩模型测(快、稳、免费),智能用真模型评(第 11 章谈 eval)。
+能:一切**机制**验证——循环结构、工具执行与配对、并行、权限拦截、会话读写、子代理编排,因为这些只依赖"消息进、消息出"的契约。不能:一切**智能**验证——模型会不会选对工具、参数填得对不对、回答质量如何。机制用桩模型测(快、稳、免费),智能用真模型评(第 13 章谈 eval)。
 </details>
 
 ## 1.10 本章小结
